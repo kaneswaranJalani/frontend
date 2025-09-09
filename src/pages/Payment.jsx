@@ -1,0 +1,428 @@
+import React, { useState, useEffect } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import axios from "axios";
+import {
+  CardElement,
+  useStripe,
+  useElements,
+} from "@stripe/react-stripe-js";
+import {
+  FiCreditCard,
+  FiCheckCircle,
+  FiLock,
+  FiShield,
+  FiCalendar,
+  FiClock,
+  FiMapPin,
+  FiArrowLeft,
+} from "react-icons/fi";
+
+const Payment = () => {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const stripe = useStripe();
+  const elements = useElements();
+
+  const [bikeData, setBikeData] = useState({
+    name: "",
+    price: 0,
+    color: "",
+    pickupLocation: "",
+    startDate: "",
+    startTime: "",
+    endTime: "",
+    userEmail: "",
+  });
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [clientSecret, setClientSecret] = useState("");
+  const [paymentRecordId, setPaymentRecordId] = useState(null);
+
+  // Helper to pick latest entry (by timestamp) from storage array
+  const getLatestRental = (arr) => {
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    try {
+      return arr
+        .filter((e) => e && e.timestamp)
+        .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp))[0];
+    } catch {
+      return arr[arr.length - 1];
+    }
+  };
+
+  // Load bike data: prefer localStorage, fallback to location.state
+  useEffect(() => {
+    let fromLocation = {};
+    if (location.state) {
+      const {
+        name,
+        price,
+        color,
+        pickupLocation,
+        startDate,
+        startTime,
+        endTime,
+        userEmail,
+      } = location.state;
+      fromLocation = {
+        name,
+        price,
+        color,
+        pickupLocation,
+        startDate,
+        startTime,
+        endTime,
+        userEmail,
+      };
+    }
+
+    let fromStorage = {};
+    try {
+      const raw = localStorage.getItem("bikeRentals");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const latest = getLatestRental(parsed);
+        if (latest) {
+          const {
+            bike,
+            color,
+            pickupLocation,
+            startDate,
+            startTime,
+            endTime,
+            totalPrice,
+            userEmail,
+          } = latest;
+          fromStorage = {
+            name: bike?.name || "",
+            price: totalPrice ?? bike?.price ?? 0,
+            color: color || "",
+            pickupLocation: pickupLocation || "",
+            startDate: startDate || "",
+            startTime: startTime || "",
+            endTime: endTime || "",
+            userEmail: userEmail || "",
+          };
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to parse bikeRentals from localStorage:", err);
+    }
+
+    // Merge: storage takes precedence over location.state if present
+    const merged = {
+      ...bikeData,
+      ...fromLocation,
+      ...fromStorage,
+    };
+
+    const {
+      name,
+      price,
+      color,
+      pickupLocation,
+      startDate,
+      startTime,
+      endTime,
+      userEmail,
+    } = merged;
+
+    if (
+      !name ||
+      !price ||
+      !color ||
+      !pickupLocation ||
+      !startDate ||
+      !startTime ||
+      !endTime
+    ) {
+      navigate("/payment", { replace: true });
+    } else {
+      setBikeData({
+        name,
+        price: Number(price) || 0,
+        color,
+        pickupLocation,
+        startDate,
+        startTime,
+        endTime,
+        userEmail: userEmail || "",
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.state, navigate]);
+
+  const {
+    name,
+    price,
+    color,
+    pickupLocation,
+    startDate,
+    startTime,
+    endTime,
+    userEmail,
+  } = bikeData;
+
+  // Combined: create payment intent + initial record
+  useEffect(() => {
+    const initIntent = async () => {
+      if (!price || price <= 0) return;
+
+      try {
+        const res = await axios.post(
+          "http://localhost:5000/api/stripe/create-and-save-intent",
+          {
+            bikeName: name,
+            amount: price,
+            color,
+            pickupLocation,
+            startDate,
+            startTime,
+            endTime,
+            paymentMethod: "card",
+            userEmail,
+          }
+        );
+        setClientSecret(res.data.clientSecret);
+        setPaymentRecordId(res.data.paymentRecordId);
+      } catch (err) {
+        console.error("Error creating & saving payment intent:", err);
+        alert("Error initializing payment. See console."); 
+      }
+    };
+
+    initIntent();
+    // only re-init if price or essential rental info changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name, price, color, pickupLocation, startDate, startTime, endTime, userEmail]);
+
+  const handleCardPayment = async () => {
+    if (!stripe || !elements) {
+      alert("Stripe is not ready.");
+      console.error("Stripe or Elements not initialized.", { stripe, elements });
+      return;
+    }
+
+    if (!clientSecret) {
+      alert("Payment not initialized yet. Try again in a moment.");
+      console.error("Missing clientSecret. Current price:", price);
+      return;
+    }
+
+    setIsProcessing(true);
+    const cardElement = elements.getElement(CardElement);
+
+    if (!cardElement) {
+      alert("Card input not found.");
+      console.error("CardElement is null.");
+      setIsProcessing(false);
+      return;
+    }
+
+    try {
+      const result = await stripe.confirmCardPayment(clientSecret, {
+        payment_method: {
+          card: cardElement,
+          billing_details: { name: "Test User" },
+        },
+      });
+
+      if (result.error) {
+        console.error("Stripe confirmCardPayment error:", result.error);
+        alert(`Payment failed: ${result.error.message}`);
+        setIsProcessing(false);
+        // finalize as failed (optional)
+        if (paymentRecordId) {
+          await axios.post("http://localhost:5000/api/stripe/finalize", {
+            paymentRecordId,
+            paymentIntentId: result?.paymentIntent?.id || "",
+            status: "failed",
+          }).catch((e) => console.warn("Finalize failure update error:", e));
+        }
+        return;
+      }
+
+      const paymentIntent = result.paymentIntent;
+      if (!paymentIntent || paymentIntent.status !== "succeeded") {
+        console.warn("Unexpected paymentIntent state:", paymentIntent);
+        alert("Payment did not succeed. Check console for details.");
+        setIsProcessing(false);
+        return;
+      }
+
+      // Extract last4 if available
+      let last4 = "****";
+      try {
+        last4 =
+          paymentIntent.charges?.data?.[0]?.payment_method_details?.card
+            ?.last4 || "****";
+      } catch {}
+
+      // Finalize backend record
+      if (paymentRecordId) {
+        try {
+          await axios.post("http://localhost:5000/api/stripe/finalize", {
+            paymentRecordId,
+            paymentIntentId: paymentIntent.id,
+            cardLast4: last4,
+            status: "succeeded",
+          });
+        } catch (finalizeErr) {
+          console.error("Error finalizing payment record:", finalizeErr);
+        }
+      }
+
+      navigate("/paymentsuccess", {
+        state: {
+          transactionId: paymentIntent.id,
+          amount: price,
+          bikeName: name,
+          pickupLocation,
+          startDate,
+          startTime,
+          endTime,
+        },
+      });
+    } catch (err) {
+      console.error("Unexpected error during payment:", err);
+      alert("Payment failed due to unexpected error. See console.");
+      // mark failed
+      if (paymentRecordId) {
+        await axios.post("http://localhost:5000/api/stripe/finalize", {
+          paymentRecordId,
+          paymentIntentId: "",
+          status: "failed",
+        }).catch(() => {});
+      }
+    }
+
+    setIsProcessing(false);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#f9f5f7] py-12 px-4">
+      <div className="max-w-4xl mx-auto">
+        <button
+          onClick={() => navigate(-1)}
+          className="flex items-center gap-2 text-[#67103d] mb-6 hover:text-[#4c092b]"
+        >
+          <FiArrowLeft /> Back to Cart
+        </button>
+
+        <div className="text-center mb-10">
+          <h1 className="text-3xl font-bold text-[#67103d] mb-2">
+            Complete Your Payment
+          </h1>
+          <p className="text-[#8a5a75]">Secure checkout with Stripe</p>
+        </div>
+
+        <div className="flex flex-col lg:flex-row gap-6">
+          {/* Order Summary */}
+          <div className="lg:w-2/5">
+            <div className="bg-white rounded-2xl shadow-sm p-6 border border-[#e8d8e1]">
+              <h2 className="text-xl font-semibold text-[#67103d] mb-4 flex items-center gap-2">
+                <FiCheckCircle className="text-[#67103d]" /> Order Summary
+              </h2>
+
+              <div className="space-y-4 mb-6">
+                <div className="flex justify-between">
+                  <span className="text-gray-600">Bike Model</span>
+                  <span className="font-medium text-[#4c092b]">{name}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-600">Color</span>
+                  <span className="font-medium text-[#4c092b] capitalize">
+                    {color}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-600 flex items-center gap-1">
+                    <FiMapPin /> Pickup Location
+                  </span>
+                  <span className="font-medium text-[#4c092b]">
+                    {pickupLocation}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-600 flex items-center gap-1">
+                    <FiCalendar /> Rental Date
+                  </span>
+                  <span className="font-medium text-[#4c092b]">
+                    {startDate}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-gray-600 flex items-center gap-1">
+                    <FiClock /> Rental Period
+                  </span>
+                  <span className="font-medium text-[#4c092b]">
+                    {startTime} - {endTime}
+                  </span>
+                </div>
+              </div>
+
+              <div className="border-t border-[#e8d8e1] pt-4">
+                <div className="flex justify-between text-lg">
+                  <span className="font-semibold text-[#67103d]">Total</span>
+                  <span className="font-bold text-[#67103d]">
+                    Rs. {price.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Payment Form */}
+          <div className="lg:w-3/5">
+            <div className="bg-white rounded-2xl shadow-sm p-6 border border-[#e8d8e1]">
+              <h2 className="text-xl font-semibold text-[#67103d] mb-6 flex items-center gap-2">
+                <FiCreditCard className="text-[#67103d]" /> Card Payment
+              </h2>
+
+              <div className="mb-4 border border-[#e8d8e1] p-4 rounded-xl bg-gray-50">
+                <CardElement
+                  options={{
+                    style: {
+                      base: {
+                        fontSize: "16px",
+                        color: "#4c092b",
+                        "::placeholder": { color: "#a87b96" },
+                      },
+                      invalid: { color: "#ff4b4b" },
+                    },
+                  }}
+                />
+              </div>
+
+              <div className="mt-8 pt-6 border-t border-[#e8d8e1]">
+                <button
+                  onClick={handleCardPayment}
+                  disabled={isProcessing}
+                  className={`w-full py-4 rounded-xl font-bold text-white flex items-center justify-center gap-2 transition-all ${
+                    isProcessing
+                      ? "bg-[#a87b96] cursor-not-allowed"
+                      : "bg-[#67103d] hover:bg-[#4c092b] shadow-lg hover:shadow-xl"
+                  }`}
+                >
+                  {isProcessing ? (
+                    "Processing..."
+                  ) : (
+                    <>
+                      <FiLock /> Pay Rs. {price.toFixed(2)}
+                    </>
+                  )}
+                </button>
+
+                <div className="mt-4 flex items-center justify-center gap-2 text-sm text-[#8a5a75]">
+                  <FiShield className="text-[#67103d]" />
+                  <span>256-bit SSL secured payment</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default Payment;
